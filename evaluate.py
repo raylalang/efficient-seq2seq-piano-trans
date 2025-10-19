@@ -94,18 +94,14 @@ def main(config: OmegaConf):
             file=sys.stderr,
         )
 
-    # ---- Decide output dir for test artifacts ----
     if not getattr(model, "test_output_dir", None):
         model.test_output_dir = _make_test_outdir(cfg, cfg.model.checkpoint_path)
 
-    # ---- Build Trainer for test ----
-    # Use leaner DDP unless you truly need find_unused_parameters=True
     if int(cfg.devices) > 1:
         strategy = DDPStrategy(find_unused_parameters=False)
     else:
         strategy = "auto"
 
-    # Precision: honor config if provided; default to 16-mixed for speed
     precision = getattr(cfg, "precision", None) or "16-mixed"
 
     trainer = pl.Trainer(

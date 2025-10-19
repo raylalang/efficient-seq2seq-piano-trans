@@ -271,7 +271,6 @@ class MT3Trainer(pl.LightningModule):
                     )
 
             # Encode context frames to the same embedding space as the main encoder
-            # (dropout allowed during train; disable if you prefer deterministic memory)
             ctx_encoded = self.model.encode(
                 ctx_feat, enable_dropout=self.training
             )  # [B, T_ctx, D]
