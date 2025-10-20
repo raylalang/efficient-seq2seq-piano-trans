@@ -1,4 +1,4 @@
-# nohup bash ./train_V5_BeatBar.sh > train_V5_BeatBar.log 2>&1 &
+# nohup bash ./train_V5_BeatBar.sh > log/train_V5_BeatBar.log 2>&1 &
 
 export CUDA_VISIBLE_DEVICES=4,5
 config=experiment_T5_V5_BeatBarContext

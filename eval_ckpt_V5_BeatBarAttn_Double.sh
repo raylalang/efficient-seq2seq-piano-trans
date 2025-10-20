@@ -1,4 +1,4 @@
-# nohup bash ./eval_ckpt_V5_BeatBarAttn_Double.sh > eval_ckpt_V5_BeatBarAttn_Double.log 2>&1 &
+# nohup bash ./eval_ckpt_V5_BeatBarAttn_Double.sh > log/eval_ckpt_V5_BeatBarAttn_Double.log 2>&1 &
 
 export CUDA_VISIBLE_DEVICES=2
 
