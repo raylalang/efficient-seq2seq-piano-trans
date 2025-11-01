@@ -4,12 +4,12 @@ defaults:
 
 model:
   use_context: true
-  context_mode: beat_bar   # beat | bar | beat_bar
+  context_mode: beat_bar  # beat | bar | beat_bar
   context_bars: 4
   beats_per_bar: 4
   beat_sigma_frames: 6
   add_tempo_features: false
-  context_fuse: concat
+  context_fuse: concat  # attn | concat | replace | gated | two_stage | film | beat_pe
 
 training:
   notes: "BeatBarContext"

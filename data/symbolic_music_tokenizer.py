@@ -775,6 +775,16 @@ class SymbolicMusicTokenizer:
         return True
 
 
+def token_is_onset(
+    token_ids: np.ndarray, onset_id_low: int, onset_id_high: int
+) -> np.ndarray:
+    """
+    token_ids: [T] or [B, T] int array
+    Returns boolean mask same shape marking ONSET tokens.
+    """
+    return (token_ids >= onset_id_low) & (token_ids <= onset_id_high)
+
+
 if __name__ == "__main__":
     tokenizer = SymbolicMusicTokenizer()
     midi_path = "dataset/maestro-v3.0.0/2004/MIDI-Unprocessed_SMF_02_R1_2004_01-05_ORIG_MID--AUDIO_02_R1_2004_05_Track05_wav.midi"

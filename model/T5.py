@@ -38,7 +38,7 @@ class Transformer(nn.Module):
         # elif config.encoder_name == "hFT_Transformer_Encoder":
         #     self.encoder = hFT_Transformer_Encoder(config)
         else:
-            raise "Unknown encoder: " + config.encoder_name
+            raise ValueError(f"Unknown encoder: {config.encoder_name}")
         # froze encoder
         if config.froze_encoder:
             for param in self.encoder.parameters():
@@ -127,6 +127,7 @@ class Transformer(nn.Module):
         use_preframe_tokens=True,
         decoder_targets_frame_index=None,
         encoder_decoder_mask=None,
+        extra=None,
     ):
 
         encoder_decoder_mask_0 = encoder_decoder_mask
@@ -212,6 +213,7 @@ class Transformer(nn.Module):
             deterministic=not enable_dropout,
             decode=decode,
             decoder_targets_frame_index=decoder_targets_frame_index,
+            extra=extra,
         )
         return decoder_output_dict
 
@@ -242,6 +244,7 @@ class Transformer(nn.Module):
         decoder_targets_frame_index=None,
         encoder_decoder_mask=None,
         additional_encoder_memory=None,
+        extra=None,
     ):
         res_dict = {}
 
@@ -257,45 +260,34 @@ class Transformer(nn.Module):
         )
 
         fuse = getattr(self.config, "context_fuse", None)
+        decoder_extras = {}
 
-        if additional_encoder_memory is not None:
-            if isinstance(additional_encoder_memory, dict) and fuse in (
+        if isinstance(additional_encoder_memory, dict):
+            if fuse in (
                 "concat",
                 "attn",
+                "gated",
             ):
                 if fuse == "concat":
                     encoder_outputs = self._fuse_context_concat(
                         encoder_outputs, additional_encoder_memory
                     )
-                else:  # "attn"
+                elif fuse == "attn":
                     encoder_outputs = self._fuse_context_attn(
                         encoder_outputs, additional_encoder_memory
                     )
-                # NOTE: T unchanged; do NOT extend encoder_decoder_mask here.
-            else:
-                # Legacy: time-append
-                if isinstance(additional_encoder_memory, dict):
-                    additional_encoder_memory = self._collect_ctx(
+                elif fuse == "gated":
+                    decoder_extras["additional_encoder_memory"] = (
                         additional_encoder_memory
                     )
-                if additional_encoder_memory is not None:
-                    additional_encoder_memory = additional_encoder_memory.to(
-                        encoder_outputs.dtype
-                    ).to(encoder_outputs.device)
-                    encoder_outputs = torch.cat(
-                        [encoder_outputs, additional_encoder_memory], dim=1
-                    )
-                    if encoder_decoder_mask is not None:
-                        B, H, T_dec, T_enc = encoder_decoder_mask.shape
-                        T_add = additional_encoder_memory.size(1)
-                        add_mask = torch.ones(
-                            (B, H, T_dec, T_add),
-                            dtype=encoder_decoder_mask.dtype,
-                            device=encoder_decoder_mask.device,
-                        )
-                        encoder_decoder_mask = torch.cat(
-                            [encoder_decoder_mask, add_mask], dim=-1
-                        )
+            else:
+                raise NotImplementedError(
+                    f"Context fuse method {fuse} not implemented."
+                )
+
+        # merge caller-provided extras (beat_phase_ids / is_onset_mask)
+        if isinstance(extra, dict):
+            decoder_extras.update(extra)
 
         decoder_output_dict = self.decode(
             encoder_outputs,
@@ -309,6 +301,7 @@ class Transformer(nn.Module):
             decode=decode,
             decoder_targets_frame_index=decoder_targets_frame_index,
             encoder_decoder_mask=encoder_decoder_mask,
+            extra=decoder_extras,
         )
 
         res_dict.update(decoder_output_dict)
@@ -333,45 +326,43 @@ class Transformer(nn.Module):
             dtype=torch.long,
             device=encoder_inputs.device,
         )
-        eos_flags = torch.zeros(batch_size, dtype=int).to(encoder_inputs.device)
-        curr_frame_index = torch.zeros(batch_size, dtype=int).to(encoder_inputs.device)
+        eos_flags = torch.zeros(batch_size, dtype=int, device=encoder_inputs.device)
+        curr_frame_index = torch.zeros(
+            batch_size, dtype=int, device=encoder_inputs.device
+        )
         max_num_tokens = 0
         encoded = self.encode(encoder_inputs, enable_dropout=False)
 
-        # concat memory for inference
         fuse = getattr(self.config, "context_fuse", None)
-        if additional_encoder_memory is not None:
-            if isinstance(additional_encoder_memory, dict) and fuse in (
-                "concat",
-                "attn",
-            ):
+        decoder_extra_static = {}
+        if isinstance(additional_encoder_memory, dict):
+            if fuse in ("concat", "attn", "gated"):
                 if fuse == "concat":
                     encoded = self._fuse_context_concat(
                         encoded, additional_encoder_memory
                     )
-                else:
+                elif fuse == "attn":
                     encoded = self._fuse_context_attn(
                         encoded, additional_encoder_memory
                     )
-                # T unchanged
-                legacy_time_append = False
-            else:
-                if isinstance(additional_encoder_memory, dict):
-                    additional_encoder_memory = self._collect_ctx(
+                elif fuse == "gated":
+                    decoder_extra_static["additional_encoder_memory"] = (
                         additional_encoder_memory
                     )
-                legacy_time_append = additional_encoder_memory is not None
-                if legacy_time_append:
-                    encoded = torch.cat([encoded, additional_encoder_memory], dim=1)
-        else:
-            legacy_time_append = False
+            else:
+                raise NotImplementedError(
+                    f"Context fuse method {fuse} not implemented."
+                )
 
-        # build masks with the new encoder length
         T = encoded.size(1)
         decoder_mask = torch.tril(
-            torch.ones((target_seq_length, target_seq_length), dtype=self.config.dtype),
+            torch.ones(
+                (target_seq_length, target_seq_length),
+                dtype=self.config.dtype,
+                device=encoder_inputs.device,
+            ),
             diagonal=0,
-        ).to(encoder_inputs.device)
+        )
         decoder_mask = (
             decoder_mask.unsqueeze(0)
             .unsqueeze(0)
@@ -380,9 +371,8 @@ class Transformer(nn.Module):
         encoder_decoder_mask = torch.ones(
             (batch_size, self.config.num_heads, target_seq_length, T),
             dtype=self.config.dtype,
-        ).to(
-            encoder_inputs.device
-        )  # [batch_size, 1, target_seq_length, T]
+            device=encoder_inputs.device,
+        )
 
         pred_step = 1
         if (
@@ -397,17 +387,13 @@ class Transformer(nn.Module):
             TOKEN_START,
             dtype=torch.long,
             device=encoder_inputs.device,
-        )  # [batch_size, pred_step]
-        # for i in tqdm(
-        #     range(0, target_seq_length, pred_step),
-        #     desc="Generating tokens (rank %d)" % global_rank,
-        # ):
-        print("Generating tokens")
+        )
+
         for i in range(0, target_seq_length, pred_step):
-            encoded_i = encoded[:, :T, :]  # [batch_size, T, n_mel]
+            encoded_i = encoded[:, :T, :]
 
             if use_kv_cache:
-                decoder_input_tokens_i = curr_token  #
+                decoder_input_tokens_i = curr_token
                 encoder_decoder_mask_i = encoder_decoder_mask[
                     :, :, i : i + pred_step, :T
                 ]
@@ -415,30 +401,24 @@ class Transformer(nn.Module):
                 decoder_positions_i = (
                     torch.arange(i, i + pred_step, device=encoder_inputs.device)
                     .unsqueeze(0)
-                    .expand([batch_size, -1])
-                )  # [1, 1, pred_step]
+                    .expand(batch_size, -1)
+                )
             else:
                 decoder_input_tokens_i = self._shift_right(
                     gen_tokens[:, : i + pred_step], shift_step=1
-                )  # [batch_size, i+pred_step]
-                encoder_decoder_mask_i = encoder_decoder_mask[
-                    :, :, : i + pred_step, :T
-                ]  # [batch_size, 1, i+pred_step, T]
+                )
+                encoder_decoder_mask_i = encoder_decoder_mask[:, :, : i + pred_step, :T]
                 decoder_mask_i = decoder_mask[:, :, : i + pred_step, : i + pred_step]
                 decoder_positions_i = None
 
-            # Slide window for encoder-decoder attention
             if (
                 i % 3 != 0
                 and hasattr(self.config, "encoder_decoder_slide_window_size")
                 and self.config.encoder_decoder_slide_window_size > 0
             ):
                 W = int(self.config.encoder_decoder_slide_window_size)
-                # integer division already floors; also clamp to last full/partial window
-                start = (curr_frame_index // W) * W  # [B]
-                start = torch.clamp(start, max=max(0, T - 1)).long()  # stay in [0, T-1]
-
-                # slice per batch (handles last partial window without padding)
+                start = (curr_frame_index // W) * W
+                start = torch.clamp(start, max=max(0, T - 1)).long()
                 enc_chunks, mask_chunks = [], []
                 for b in range(batch_size):
                     s = int(start[b].item())
@@ -448,28 +428,6 @@ class Transformer(nn.Module):
                 encoded_i = torch.cat(enc_chunks, dim=0)
                 encoder_decoder_mask_i = torch.cat(mask_chunks, dim=0)
 
-                # ALWAYS re-append context memory if using legacy time-append
-                if additional_encoder_memory is not None and legacy_time_append:
-                    T_add = additional_encoder_memory.size(1)
-                    add_mem = additional_encoder_memory.to(encoded_i.dtype).to(
-                        encoded_i.device
-                    )
-                    encoded_i = torch.cat([encoded_i, add_mem], dim=1)
-                    add_mask = torch.ones(
-                        (
-                            batch_size,
-                            self.config.num_heads,
-                            encoder_decoder_mask_i.size(2),
-                            T_add,
-                        ),
-                        dtype=encoder_decoder_mask_i.dtype,
-                        device=encoder_decoder_mask_i.device,
-                    )
-                    encoder_decoder_mask_i = torch.cat(
-                        [encoder_decoder_mask_i, add_mask], dim=-1
-                    )
-
-            # Hierarchical pooling
             encoded_pooling_dict = None
             if (
                 hasattr(self.config, "cross_attention_hierarchy_pooling")
@@ -484,13 +442,14 @@ class Transformer(nn.Module):
                             encoded_pool.size(1) // pooling,
                             pooling,
                             encoded_pool.size(2),
-                        ).mean(
-                            dim=2
-                        )  # [batch, 1, encoded_length, emb_dim]
-                    encoded_pooling_dict[pooling] = (
-                        encoded_pool  # Save the encoded_i for later use
-                    )
+                        ).mean(dim=2)
+                    encoded_pooling_dict[pooling] = encoded_pool
                 encoded_i = None
+
+            pos = torch.arange(i, i + pred_step, device=encoder_inputs.device)
+            is_onset_step = (pos % 3 == 0).unsqueeze(0).expand(batch_size, -1)
+            decoder_extra = dict(decoder_extra_static)
+            decoder_extra["is_onset_mask"] = is_onset_step
 
             decoder_output_dict = self.decoder(
                 encoded_i,
@@ -501,14 +460,13 @@ class Transformer(nn.Module):
                 encoder_decoder_mask=encoder_decoder_mask_i,
                 deterministic=True,
                 decode=use_kv_cache,
+                extra=decoder_extra,
             )
 
-            # Take just the step we’re decoding and slice to actual vocab size
             logits_step = decoder_output_dict["decoder_outputs"][
                 :, -pred_step:, : self.config.vocab_size
             ]
 
-            # (A) Optional “format check” now reads from logits (argmax identical to softmax argmax)
             if getattr(self.config, "hybrid_global_local_cross_attn", False):
                 tokens_ori = logits_step.argmax(dim=-1)
                 eos_flags_int = eos_flags.int()
@@ -539,49 +497,35 @@ class Transformer(nn.Module):
                             Tokenizer.TokenPitch,
                             Tokenizer.TokenNoteOff,
                         )
-                    elif i % 3 == 2:
+                    else:
                         prev_token_i = gen_tokens[b, i - 1].item()
-                        if (
-                            Tokenizer.TokenNoteOff.is_instance(prev_token_i)
-                            and token_i != TOKEN_BLANK
-                        ):
-                            print(
-                                f"Warning: velocity after NoteOff should be {TOKEN_BLANK}, got {token_i}."
-                            )
                         dest_token_type_i = (Tokenizer.TokenVel,)
-                    if token_type_i not in dest_token_type_i:
-                        print(
-                            f"Warning: token {token_i} at (b={b}, i={i}) unexpected. Expected {dest_token_type_i}, got {token_type_i}."
-                        )
+                    _ = token_type_i in dest_token_type_i
 
-            # (B) Apply “forcing” as **logit biases** (equivalent to adding log-prob mass)
-            if getattr(self.config, "hybrid_global_local_cross_attn", False):
-                if i % 3 == 0:  # Onset or EOS
+                if i % 3 == 0:
                     b, e = Tokenizer.TokenOnset.get_bound()
                     logits_step[:, :, b:e] += 1.0
                     logits_step[:, :, self.eos_token] += 1.0
-                elif i % 3 == 1:  # Pitch or NoteOff
+                elif i % 3 == 1:
                     b1, e1 = Tokenizer.TokenPitch.get_bound()
                     logits_step[:, :, b1:e1] += 1.0
                     b2, e2 = Tokenizer.TokenNoteOff.get_bound()
                     logits_step[:, :, b2:e2] += 1.0
-                elif i % 3 == 2:  # Velocity or BLANK
+                else:
                     b, e = Tokenizer.TokenVel.get_bound()
                     logits_step[:, :, b:e] += 1.0
                     logits_step[:, :, TOKEN_BLANK] += 1.0
 
-            curr_token = logits_step.argmax(dim=-1)  # [batch_size, pred_step]
-
+            curr_token = logits_step.argmax(dim=-1)
             gen_tokens[:, i : i + pred_step] = curr_token
             max_num_tokens += pred_step
-            # Check  EOS
+
             eos_flags = eos_flags | (curr_token[:, 0] == self.eos_token).to(
                 eos_flags.dtype
             )
             if break_on_eos and eos_flags.int().sum() == batch_size:
                 break
 
-            # Update current frame index
             gen_onsets = curr_token[:, 0]
             frames_per_second = DEFAULT_SAMPLE_RATE / DEFAULT_HOP_WIDTH
             eos_flags_int = eos_flags.int()
@@ -590,15 +534,13 @@ class Transformer(nn.Module):
                 if eos_flags_int[b] == 1:
                     curr_frame_index[b] = T - 1
                     continue
-                if Tokenizer.TokenOnset.is_instance(
-                    onset_i
-                ):  # Check if it is a onset token
+                if Tokenizer.TokenOnset.is_instance(onset_i):
                     onset_val = Tokenizer.TokenOnset.get_value(onset_i)
                     onset_sec = onset_val / Tokenizer.ONSET_SEC_UP_SAMPLING
                     onset_frame_index = int(onset_sec * frames_per_second)
                     curr_frame_index[b] = min(T - 1, onset_frame_index)
 
-        return gen_tokens  # [:, :max_num_tokens]
+        return gen_tokens
 
     def _collect_ctx(self, add_mem_dict, return_mask=False):
         mems, masks = [], []

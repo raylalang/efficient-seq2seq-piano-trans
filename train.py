@@ -171,6 +171,7 @@ class MT3Trainer(pl.LightningModule):
         decoder_targets_frame_index=None,
         encoder_decoder_mask=None,
         additional_encoder_memory=None,
+        extra=None,
     ):
         return self.model.forward(
             encoder_input_tokens,
@@ -181,6 +182,7 @@ class MT3Trainer(pl.LightningModule):
             decoder_targets_frame_index=decoder_targets_frame_index,
             encoder_decoder_mask=encoder_decoder_mask,
             additional_encoder_memory=additional_encoder_memory,
+            extra=extra,
         )
 
     def log_time_event(self, event_name):
@@ -235,6 +237,44 @@ class MT3Trainer(pl.LightningModule):
 
         decoder_targets_frame_index = batch["decoder_targets_frame_index"]
         encoder_decoder_mask = batch["encoder_decoder_mask"]
+
+        # === Build beat_phase_ids [B,T] and is_onset_mask [B,T] ===
+        B, T = decoder_target_tokens.size()
+        beats_per_bar = int(getattr(self.config.model, "beats_per_bar", 4))
+        num_phase_bins = int(
+            getattr(self.config.model, "rhythm_gate", {}).get("num_phase_bins", 32)
+        )
+
+        # context_beat_times comes from collate_with_context (already used below for pooler)
+        cbt = batch.get(
+            "context_beat_times", None
+        )  # list[tensor] or padded tensor [B, K]
+        beat_phase_ids_list = []
+        for b in range(B):
+            # take valid beat times for this sample
+            if isinstance(cbt, torch.Tensor):
+                bt = cbt[b][cbt[b] >= 0].to(self.device, non_blocking=True)  # [Kb]
+            else:
+                bt = cbt[b].to(self.device)  # list/tensor
+            # frame indices for each decoder step (already [B,T])
+            fi = decoder_targets_frame_index[b].to(self.device, non_blocking=True)
+            phase_b = _phase_ids_from_frame_index(
+                fi,
+                bt,
+                hop_length=self.config.data.hop_length,
+                sample_rate=self.config.data.sample_rate,
+                beats_per_bar=beats_per_bar,
+                num_phase_bins=num_phase_bins,
+            )
+            beat_phase_ids_list.append(phase_b)
+        beat_phase_ids = torch.stack(beat_phase_ids_list, dim=0).long()  # [B,T]
+        is_onset_mask = (
+            _is_onset_mask_from_positions(T).to(self.device)[None, :].expand(B, -1)
+        )  # [B,T]
+
+        # stash into batch for the model/decoder
+        batch["beat_phase_ids"] = beat_phase_ids
+        batch["is_onset_mask"] = is_onset_mask.bool()
 
         # Clip seq len if it is shorter than the max.
         if False:
@@ -331,6 +371,15 @@ class MT3Trainer(pl.LightningModule):
             decoder_targets_frame_index=decoder_targets_frame_index,
             encoder_decoder_mask=encoder_decoder_mask,
             additional_encoder_memory=additional_encoder_memory,
+            extra={
+                "beat_phase_ids": batch.get("beat_phase_ids", None),
+                "is_onset_mask": batch.get("is_onset_mask", None),
+                "additional_encoder_memory": (
+                    additional_encoder_memory
+                    if getattr(self.config.model, "context_fuse", "concat") == "gated"
+                    else None
+                ),
+            },
         )
 
         self.log_time_event("forward_done")
@@ -1158,6 +1207,47 @@ class MT3Trainer(pl.LightningModule):
 @rank_zero_only
 def Init_rank_zero_only(log_dir):
     os.environ["MT3-LOGGER-PATH"] = log_dir
+
+
+def _phase_ids_from_frame_index(
+    frame_idx_1d: torch.Tensor,
+    beat_times_1d: torch.Tensor,
+    hop_length: int,
+    sample_rate: int,
+    beats_per_bar: int = 4,
+    num_phase_bins: int = 32,
+) -> torch.Tensor:
+    """
+    frame_idx_1d:  [T_dec] int frames for each decoder step (on non-onset steps you
+                    can reuse the last onset's frame index or leave as-is)
+    beat_times_1d: [K_beats] float seconds (sorted, >0 pads should be removed already)
+    Returns:       [T_dec] int32 in [0, num_phase_bins-1]
+    """
+    # seconds for each step
+    t_sec = frame_idx_1d.float() * (hop_length / float(sample_rate))  # [T_dec]
+    # beat index for each second (searchsorted)
+    # NOTE: ensure beat_times is strictly increasing; if empty, fallback zeros
+    if beat_times_1d.numel() < 2:
+        return torch.zeros_like(frame_idx_1d, dtype=torch.long)
+    # searchsorted: for each t, find last beat <= t
+    idx = torch.searchsorted(beat_times_1d, t_sec, right=True) - 1  # [T_dec]
+    idx = torch.clamp(idx, 0, beat_times_1d.numel() - 2)
+    t0 = beat_times_1d[idx]  # [T_dec]
+    t1 = beat_times_1d[idx + 1]  # [T_dec]
+    frac = (t_sec - t0) / torch.clamp(t1 - t0, min=1e-6)
+    # phase within bar in [0,1)
+    bar_phase = ((idx.float() + frac) % beats_per_bar) / float(beats_per_bar)
+    phase = torch.clamp((bar_phase * num_phase_bins).long(), 0, num_phase_bins - 1)
+    return phase  # [T_dec]
+
+
+def _is_onset_mask_from_positions(seq_len: int) -> torch.Tensor:
+    """
+    Compound-word schedule = (onset, pitch, velocity) repeating every 3 tokens.
+    Returns: [T_dec] bool
+    """
+    pos = torch.arange(seq_len)
+    return pos % 3 == 0
 
 
 @hydra.main(config_path="config", config_name="main_config", version_base=None)

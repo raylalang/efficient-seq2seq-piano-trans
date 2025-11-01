@@ -1,10 +1,13 @@
-
 from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import numpy as np
 
-def gaussian_weights(frame_times_sec: torch.Tensor, centers_sec: torch.Tensor, sigma: float):
+
+def gaussian_weights(
+    frame_times_sec: torch.Tensor, centers_sec: torch.Tensor, sigma: float
+):
     """
     frame_times_sec: [T] or [B, T]
     centers_sec: [K] (K beats)
@@ -18,8 +21,31 @@ def gaussian_weights(frame_times_sec: torch.Tensor, centers_sec: torch.Tensor, s
     w = w / (w.sum(dim=1, keepdim=True) + 1e-8)
     return w
 
+
+def compute_token_beat_phase_ids(
+    token_onset_beats: np.ndarray, beats_per_bar: int = 4, num_phase_bins: int = 32
+) -> np.ndarray:
+    """
+    token_onset_beats: float32 [T_dec] (or [B, T_dec]) — onset times in beat units.
+    Returns int64 [T_dec] (or [B, T_dec]) in [0, num_phase_bins-1].
+    """
+    # Fractional phase within bar in [0, 1)
+    bar_phase = np.mod(token_onset_beats, beats_per_bar) / float(beats_per_bar)
+    phase_id = np.clip(
+        (bar_phase * num_phase_bins).astype(np.int64), 0, num_phase_bins - 1
+    )
+    return phase_id
+
+
 class BeatPooler(nn.Module):
-    def __init__(self, d_model: int, sigma_frames: float = 6.0, hop_length: int = 512, sample_rate: int = 16000, add_tempo_features: bool = False):
+    def __init__(
+        self,
+        d_model: int,
+        sigma_frames: float = 6.0,
+        hop_length: int = 512,
+        sample_rate: int = 16000,
+        add_tempo_features: bool = False,
+    ):
         super().__init__()
         self.d_model = d_model
         self.sigma_frames = float(sigma_frames)
@@ -38,7 +64,9 @@ class BeatPooler(nn.Module):
         B, T, d = enc_frames.shape
         device = enc_frames.device
         # Frame times in seconds
-        frame_times_sec = torch.arange(T, device=device, dtype=torch.float32) * (self.hop_length / float(self.sample_rate))
+        frame_times_sec = torch.arange(T, device=device, dtype=torch.float32) * (
+            self.hop_length / float(self.sample_rate)
+        )
         # Normalize for each sample independently
         beat_embs = []
         max_K = 0
@@ -64,14 +92,18 @@ class BeatPooler(nn.Module):
         sigma_sec = self.sigma_frames * (self.hop_length / float(self.sample_rate))
         W = []
         for b in range(B):
-            w = gaussian_weights(frame_times_sec, padded[b, mask[b]], sigma=sigma_sec)  # [K_b, T]
+            w = gaussian_weights(
+                frame_times_sec, padded[b, mask[b]], sigma=sigma_sec
+            )  # [K_b, T]
             W.append(w)
         # Pool
         beat_emb = []
         for b in range(B):
             Kb = W[b].shape[0]
             if Kb == 0:
-                beat_emb.append(torch.zeros((1, d), device=device, dtype=enc_frames.dtype))
+                beat_emb.append(
+                    torch.zeros((1, d), device=device, dtype=enc_frames.dtype)
+                )
                 continue
             # [Kb, T] @ [T, d] -> [Kb, d]
             pooled = W[b] @ enc_frames[b]
@@ -83,6 +115,7 @@ class BeatPooler(nn.Module):
             out[b, :Kb] = pooled
         return out, mask  # mask shows valid beats per sample
 
+
 class BarPooler(nn.Module):
     def __init__(self, d_model: int, add_bar_pos: bool = True):
         super().__init__()
@@ -91,7 +124,9 @@ class BarPooler(nn.Module):
         if add_bar_pos:
             self.pos_embed = nn.Embedding(128, d_model)
 
-    def forward(self, beat_emb: torch.Tensor, beat_mask: torch.Tensor, beats_per_bar: int = 4):
+    def forward(
+        self, beat_emb: torch.Tensor, beat_mask: torch.Tensor, beats_per_bar: int = 4
+    ):
         """
         beat_emb: [B, K, d]; beat_mask: [B, K] boolean
         Returns bar_emb: [B, M, d], bar_mask: [B, M] boolean
@@ -102,7 +137,7 @@ class BarPooler(nn.Module):
         # Group by simple folding
         pad_len = M * beats_per_bar - K
         if pad_len > 0:
-            beat_emb = F.pad(beat_emb, (0, 0, 0, pad_len))   # pad K dimension
+            beat_emb = F.pad(beat_emb, (0, 0, 0, pad_len))  # pad K dimension
             beat_mask = F.pad(beat_mask, (0, pad_len), value=False)
         beat_emb = beat_emb.view(B, M, beats_per_bar, d)
         beat_mask = beat_mask.view(B, M, beats_per_bar)
@@ -111,7 +146,7 @@ class BarPooler(nn.Module):
         masked = beat_emb * beat_mask.unsqueeze(-1).to(beat_emb.dtype)
         denom = beat_mask.sum(dim=2, keepdim=True).clamp_min(1).to(beat_emb.dtype)
         bar_emb = masked.sum(dim=2) / denom  # [B, M, d]
-        bar_mask = (denom.squeeze(-1) > 0)
+        bar_mask = denom.squeeze(-1) > 0
 
         if self.add_bar_pos:
             # add absolute bar index (0..M-1) embedding
