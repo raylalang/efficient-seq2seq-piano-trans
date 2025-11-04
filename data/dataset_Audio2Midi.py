@@ -43,6 +43,7 @@ from data.beat_context import (
     slice_context_seconds,
     bar_index_for_time,
 )
+from data.motif_intervals import MotifIntervalDB, mask_from_onsets
 
 
 from collections import defaultdict
@@ -131,6 +132,7 @@ class SingleWavDataset(Dataset):
 
         self._beat_times_sec = None
         self._tempo = None
+        self._motif_db = MotifIntervalDB(self.dataset_dir)
 
     def __len__(self):
         # if self.random_clip == True:
@@ -374,6 +376,58 @@ class SingleWavDataset(Dataset):
                 "dataset_index": torch.tensor(self.dataset_index, dtype=torch.long),
             }
         )
+        # === MNID supervision mask (per-token) ===
+        # We mark ONLY onset-token positions that fall inside any projected motif interval as 1.0
+        try:
+            # 1) reconstruct relpath from self.midi_path -> "<work>/<perf>.wav"
+            cache_root = os.path.join(self.dataset_dir, self.config.data.cache_dir_name)
+            rel_cache = os.path.splitext(os.path.relpath(self.midi_path, cache_root))[
+                0
+            ]  # e.g., "Op002No1-01>AB96"
+            rel_key = rel_cache.replace(">", "/") + ".wav"  # "Op002No1-01/AB96.wav"
+
+            # 2) collect absolute onset seconds ONLY for onset tokens in the current window
+            #    'seconds' are relative to clip begin; add 'begin_sec' to get absolute seconds in the full audio.
+            onset_indices = []
+            onset_secs_abs = []
+            # limit to valid token region (exclude EOS padding)
+            valid_T = int(row["decoder_targets_len"].item())
+            # NOTE: 'seconds' was built above to align with tokens up to seq_len (EOS included at the end).
+            # We only consider positions < valid_T-1 (avoid EOS entry).
+            for i in range(0, max(0, valid_T - 1)):
+                tok = int(decoder_targets[i].item())
+                if TokenOnset.is_instance(tok):
+                    onset_indices.append(i)
+                    # seconds list is built along tokenization; reuse frame index if seconds missing
+                    # We derive the token's absolute time:
+                    sec_rel = (
+                        float(seconds[i])
+                        if i < len(seconds)
+                        else float(decoder_targets_frame_index[i].item())
+                        * (self.hop_length / DEFAULT_SAMPLE_RATE)
+                    )
+                    onset_secs_abs.append(sec_rel + float(begin_sec))
+
+            onset_secs_abs = np.asarray(onset_secs_abs, dtype=np.float32)
+
+            # 3) fetch motif intervals for this piece and compute membership
+            intervals = self._motif_db.get(rel_key)  # shape [N,2], absolute seconds
+            onset_in_motif = (
+                mask_from_onsets(onset_secs_abs, intervals)
+                if onset_secs_abs.size > 0
+                else np.zeros((0,), dtype=np.float32)
+            )
+
+            # 4) build full per-token mask (length = max_token_len), set 1.0 at onset positions inside motifs
+            motif_mask = torch.zeros((self.max_token_length,), dtype=torch.float32)
+            for j, pos in enumerate(onset_indices):
+                if j < len(onset_in_motif) and onset_in_motif[j] > 0.5:
+                    motif_mask[pos] = 1.0
+        except Exception as _e:
+            # robust fallback: emit zeros if anything goes wrong
+            motif_mask = torch.zeros((self.max_token_length,), dtype=torch.float32)
+
+        row["decoder_targets_motif_mask"] = motif_mask
 
         return row
 
