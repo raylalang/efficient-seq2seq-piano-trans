@@ -76,6 +76,10 @@ class Transformer(nn.Module):
         self.pad_token = TOKEN_PAD
         self.eos_token = TOKEN_END
 
+        self.enable_mnid = getattr(config, "enable_mnid", False)
+        if self.enable_mnid:
+            self.mnid_head = nn.Linear(D, 1)
+
     def encode(
         self, encoder_input_tokens, encoder_segment_ids=None, enable_dropout=True
     ):
@@ -312,6 +316,17 @@ class Transformer(nn.Module):
         )
 
         res_dict.update(decoder_output_dict)
+
+        if self.enable_mnid:
+            # MNID logits from decoder hidden states
+            dec_states = decoder_output_dict.get("decoder_last_hidden_state", None)
+            if dec_states is None:
+                # Shape required: [B, T, D], where D == config.emb_dim
+                raise RuntimeError("MNID head: decoder hidden states not found.")
+
+            # dec_states: [B, T, D] -> mnid_logits: [B, T, 1]
+            mnid_logits = self.mnid_head(dec_states)
+            res_dict["mnid_logits"] = mnid_logits
 
         return res_dict
 

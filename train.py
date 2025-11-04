@@ -149,7 +149,8 @@ class MT3Trainer(pl.LightningModule):
         else:
             raise ValueError(f"Unknown feature format: {config.data.features}")
 
-        if getattr(self.config.model, "use_context", False):
+        self.use_context = getattr(self.config.model, "use_context", False)
+        if self.use_context:
             self.beat_pooler = BeatPooler(
                 d_model=self.config.model.emb_dim,
                 sigma_frames=getattr(self.config.model, "beat_sigma_frames", 6),
@@ -160,6 +161,11 @@ class MT3Trainer(pl.LightningModule):
                 ),
             )
             self.bar_pooler = BarPooler(d_model=self.config.model.emb_dim)
+
+        self.enable_mnid = getattr(self.config.model, "enable_mnid", False)
+        if self.enable_mnid:
+            self.mnid_loss_fn = nn.BCEWithLogitsLoss(reduction="none")
+            self.lambda_mnid = float(getattr(self.config.training, "lambda_mnid", 0.3))
 
     def forward(
         self,
@@ -257,9 +263,7 @@ class MT3Trainer(pl.LightningModule):
         # => [B*T, n_token, vocab_size], [B, T, 128]
 
         additional_encoder_memory = None
-        if getattr(self.config.model, "use_context", False) and (
-            "context_audio" in batch
-        ):
+        if self.use_context and ("context_audio" in batch):
             ctx = batch["context_audio"]  # [B, n_wave]
             with torch.no_grad():
                 ctx_feat = self.features_extracter(ctx[:, :-1]).transpose(
@@ -355,6 +359,27 @@ class MT3Trainer(pl.LightningModule):
                 else:
                     loss_dict[dic["loss_name"]] = loss
                     total_loss += loss
+            if (
+                self.enable_mnid
+                and ("mnid_logits" in outputs_dict)
+                and ("decoder_targets_motif_mask" in batch)
+            ):
+                # mnid_logits: [B,T,1] -> [B,T]
+                mnid_logits = outputs_dict["mnid_logits"].squeeze(-1)
+                mnid_target = batch["decoder_targets_motif_mask"].to(
+                    mnid_logits.dtype
+                )  # [B,T]
+                # valid mask (ignore PAD)
+                if "decoder_targets_mask" in batch:
+                    valid = batch["decoder_targets_mask"].to(mnid_logits.dtype)
+                else:
+                    valid = torch.ones_like(mnid_target, dtype=mnid_target.dtype)
+                bce = self.mnid_loss_fn(mnid_logits, mnid_target)  # [B,T]
+                # mask then average over valid positions
+                denom = torch.clamp(valid.sum(), min=1.0)
+                mnid_loss = (bce * valid).sum() / denom
+                loss_dict["mnid_bce"] = mnid_loss
+                total_loss = total_loss + self.lambda_mnid * mnid_loss
             loss_dict["loss"] = total_loss
         self.log_time_event("loss_cal_done")
 
@@ -688,9 +713,7 @@ class MT3Trainer(pl.LightningModule):
         curr_time_sec = std_time.time()
 
         additional_encoder_memory = None
-        if getattr(self.config.model, "use_context", False) and (
-            "context_audio" in batch
-        ):
+        if self.use_context and ("context_audio" in batch):
             ctx = batch["context_audio"]  # [B, n_wave]
             with torch.no_grad():
                 ctx_feat = self.features_extracter(ctx[:, :-1]).transpose(
@@ -1026,7 +1049,37 @@ class MT3Trainer(pl.LightningModule):
                 self.log("test/%s" % k, v)
 
     def configure_optimizers(self):
-        optimizer = AdamW(self.model.parameters(), self.config.training.learning_rate)
+        base_lr = float(self.config.training.learning_rate)
+        optimizer = AdamW(self.model.parameters(), base_lr)
+
+        if self.enable_mnid:
+            mnid_lr_multiplier = float(
+                getattr(self.config.training, "mnid_lr_multiplier", 4.0)
+            )
+            base_params, head_params = [], []
+            for n, p in self.model.named_parameters():
+                if not p.requires_grad:
+                    continue
+                if "mnid_head" in n:
+                    head_params.append(p)
+                else:
+                    base_params.append(p)
+            param_groups = [{"params": base_params, "lr": base_lr}]
+            if len(head_params) > 0:
+                param_groups.append(
+                    {"params": head_params, "lr": base_lr * mnid_lr_multiplier}
+                )
+            optimizer = AdamW(
+                param_groups,
+                lr=base_lr,
+                weight_decay=float(getattr(self.config.training, "weight_decay", 0.01)),
+            )
+        else:
+            optimizer = AdamW(
+                self.model.parameters(),
+                lr=base_lr,
+                weight_decay=float(getattr(self.config.training, "weight_decay", 0.01)),
+            )
 
         # scheduler = CosineAnnealingLR(optimizer, T_max=10)
         # scheduler.get_lr()
@@ -1272,22 +1325,18 @@ def my_main(config: OmegaConf):
     if config.training.mode != "train":
         logger_list = []
     trainer = pl.Trainer(
-        devices=config.devices,  # 1 [1,2, 4, 5, 6,7]
-        accelerator=config.accelerator,  # "gpu"
+        devices=config.devices,
+        accelerator=config.accelerator,
         logger=logger_list,
-        #  val_check_interval=0.0, # 0.0:disable, None:total training batch.
         check_val_every_n_epoch=config.training.evaluation_epochs,
         max_steps=config.training.training_steps,
         # reload_dataloaders_every_n_epochs=5,
         reload_dataloaders_every_n_epochs=0,
         log_every_n_steps=50,
-        #  strategy="dp",
-        # strategy='ddp_find_unused_parameters_true'
         gradient_clip_val=0.5,
         gradient_clip_algorithm="value",
         # callbacks=[val_call_back,]
         strategy=DDPStrategy(find_unused_parameters=True),
-        # strategy=DDPStrategy(find_unused_parameters=False),
         precision="16-mixed",
         num_sanity_val_steps=0,
     )
