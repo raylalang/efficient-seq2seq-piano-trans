@@ -1,4 +1,4 @@
-# nohup bash ./eval_ckpt_MAESTRO_V0_MNID_BPSD_ckpt_Double.sh > log/eval_ckpt_MAESTRO_V0_MNID_BPSD_ckpt_Double.log 2>&1 &
+# nohup bash ./scripts/eval/eval_ckpt_MAESTRO_V0_MNID_BPSD_ckpt_Double.sh > log/eval_ckpt_MAESTRO_V0_MNID_BPSD_ckpt_Double.log 2>&1 &
 
 export CUDA_VISIBLE_DEVICES=5
 MODEL_DIR="runs/Transformer-T5/251101-235034_NoContextMNIDTuningDouble"

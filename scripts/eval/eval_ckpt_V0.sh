@@ -1,4 +1,4 @@
-# nohup bash ./eval_ckpt_V0.sh > log/eval_ckpt_V0.log 2>&1 &
+# nohup bash ./scripts/eval/eval_ckpt_V0.sh > log/eval_ckpt_V0.log 2>&1 &
 
 export CUDA_VISIBLE_DEVICES=5
 CKPT_V0=runs/Transformer-T5/251006-115142_NoContext/cpt/latest.ckpt

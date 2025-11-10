@@ -1,8 +1,8 @@
-# nohup bash ./eval_ckpt_V5_BarAttn_Double.sh > log/eval_ckpt_V5_BarAttn_Double.log 2>&1 &
+# nohup bash ./scripts/eval/eval_ckpt_V5_BarConcat_Double.sh > log/eval_ckpt_V5_BarConcat_Double.log 2>&1 &
 
-export CUDA_VISIBLE_DEVICES=4
+export CUDA_VISIBLE_DEVICES=6
 
-MODEL_DIR="runs/Transformer-T5/251011-154113_BarAttnDoubleContext"
+MODEL_DIR="runs/Transformer-T5/251013-155507_BarConcatDoubleContext"
 CKPT_PATH="$MODEL_DIR/cpt/latest.ckpt"
 
 python evaluate.py \

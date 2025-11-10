@@ -1,4 +1,4 @@
-# nohup bash ./train_V0_MNID_BPSD_ckpt_Double.sh > log/train_V0_MNID_BPSD_ckpt_Double.log 2>&1 &
+# nohup bash ./scripts/train/train_V0_MNID_BPSD_ckpt_Double.sh > log/train_V0_MNID_BPSD_ckpt_Double.log 2>&1 &
 
 export CUDA_VISIBLE_DEVICES=6,7
 config=experiment_T5_V0

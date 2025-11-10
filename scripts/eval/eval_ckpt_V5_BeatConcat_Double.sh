@@ -1,8 +1,8 @@
-# nohup bash ./eval_ckpt_V5_BeatAttn_Double.sh > log/eval_ckpt_V5_BeatAttn_Double.log 2>&1 &
+# nohup bash ./scripts/eval/eval_ckpt_V5_BeatConcat_Double.sh > log/eval_ckpt_V5_BeatConcat_Double.log 2>&1 &
 
-export CUDA_VISIBLE_DEVICES=5
+export CUDA_VISIBLE_DEVICES=7
 
-MODEL_DIR="runs/Transformer-T5/251011-152522_BeatAttnDoubleContext"
+MODEL_DIR="runs/Transformer-T5/251013-155513_BeatConcatDoubleContext"
 CKPT_PATH="$MODEL_DIR/cpt/latest.ckpt"
 
 python evaluate.py \

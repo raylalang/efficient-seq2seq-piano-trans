@@ -1,4 +1,4 @@
-# nohup bash ./eval_ckpt_BPSD_V0_Double.sh > log/eval_ckpt_BPSD_V0_Double.log 2>&1 &
+# nohup bash ./scripts/eval/eval_ckpt_BPSD_V0_Double.sh > log/eval_ckpt_BPSD_V0_Double.log 2>&1 &
 
 export CUDA_VISIBLE_DEVICES=7
 MODEL_DIR="runs/Transformer-T5/251007-185013_NoContextDouble"
