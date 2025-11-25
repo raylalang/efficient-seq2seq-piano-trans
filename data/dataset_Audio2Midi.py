@@ -28,7 +28,7 @@ from glob import glob
 import json
 import pandas as pd
 
-from data.constants import *
+from data.constants import sm_tokenizer, TOKEN_PAD, DEFAULT_SAMPLE_RATE
 
 from data.symbolic_music_tokenizer import (
     SymbolicMusicTokenizer,
@@ -43,16 +43,16 @@ from data.beat_context import (
     slice_context_seconds,
     bar_index_for_time,
 )
-from data.motif_intervals import MotifIntervalDB, mask_from_onsets
+from data.motif_notes import MotifNoteDB
 
 
 from collections import defaultdict
 
 
-# Hash string to int 0~9.
-def stable_hash_to_digit(s: str) -> int:
-    h = hashlib.md5(s.encode()).hexdigest()
-    return int(h, 16) % 10
+def stable_hash_to_int32(s: str) -> int:
+    h = hashlib.md5(s.encode("utf-8")).digest()
+    # first 4 bytes -> unsigned 32-bit int
+    return int.from_bytes(h[:4], byteorder="big", signed=False)
 
 
 class SingleWavDataset(Dataset):
@@ -132,7 +132,10 @@ class SingleWavDataset(Dataset):
 
         self._beat_times_sec = None
         self._tempo = None
-        self._motif_db = MotifIntervalDB(self.dataset_dir)
+        self._motif_db = MotifNoteDB(
+            self.dataset_dir,
+            cache_dir_name=self.config.data.cache_dir_name,
+        )
 
     def __len__(self):
         # if self.random_clip == True:
@@ -254,10 +257,10 @@ class SingleWavDataset(Dataset):
 
         # Limit the token len to max_len
         if sel_tokens.size()[0] > max_token_len:
-            print(
-                "Decoder target length(%d) > max(%d)."
-                % (sel_tokens.size()[0], max_token_len)
-            )
+            # print(
+            #     "Decoder target length(%d) > max(%d)."
+            #     % (sel_tokens.size()[0], max_token_len)
+            # )
             sel_tokens = sel_tokens[:max_token_len]
 
         seq_len = sel_tokens.size()[0]
@@ -376,58 +379,167 @@ class SingleWavDataset(Dataset):
                 "dataset_index": torch.tensor(self.dataset_index, dtype=torch.long),
             }
         )
-        # === MNID supervision mask (per-token) ===
-        # We mark ONLY onset-token positions that fall inside any projected motif interval as 1.0
-        try:
-            # 1) reconstruct relpath from self.midi_path -> "<work>/<perf>.wav"
-            cache_root = os.path.join(self.dataset_dir, self.config.data.cache_dir_name)
-            rel_cache = os.path.splitext(os.path.relpath(self.midi_path, cache_root))[
-                0
-            ]  # e.g., "Op002No1-01>AB96"
-            rel_key = rel_cache.replace(">", "/") + ".wav"  # "Op002No1-01/AB96.wav"
 
-            # 2) collect absolute onset seconds ONLY for onset tokens in the current window
-            #    'seconds' are relative to clip begin; add 'begin_sec' to get absolute seconds in the full audio.
+        # === MNID supervision mask (per-token, note-based) ===
+        # We mark ONLY onset-token positions that correspond to motif notes as 1.0,
+        # build BIOE labels, and attach piece-local class/instance IDs.
+        try:
+            # one-time debug flag for this dataset instance
+            if not hasattr(self, "_mnid_debug_done"):
+                self._mnid_debug_done = False
+
+            # 1) reconstruct performance id from self.midi_path, e.g.:
+            #    <root>/cache/Beethoven_Op002No1-01_AS35.mid -> Beethoven_Op002No1-01_AS35.wav
+            cache_root = os.path.join(self.dataset_dir, self.config.data.cache_dir_name)
+            rel_cache = os.path.relpath(self.midi_path, cache_root)
+            base = os.path.splitext(os.path.basename(rel_cache))[0]
+            rel_wav = base + ".wav"  # for MotifNoteDB lookup
+
+            # piece_key (scope for hashing IDs): Beethoven_Op002No1-01
+            if "_" in base:
+                piece_key = base.rsplit("_", 1)[0]
+            else:
+                piece_key = base
+
+            # 2) collect absolute onset seconds ONLY for onset tokens in this clip
             onset_indices = []
             onset_secs_abs = []
-            # limit to valid token region (exclude EOS padding)
+
             valid_T = int(row["decoder_targets_len"].item())
-            # NOTE: 'seconds' was built above to align with tokens up to seq_len (EOS included at the end).
-            # We only consider positions < valid_T-1 (avoid EOS entry).
-            for i in range(0, max(0, valid_T - 1)):
-                tok = int(decoder_targets[i].item())
+            for i_tok in range(0, max(0, valid_T - 1)):
+                tok = int(decoder_targets[i_tok].item())
                 if TokenOnset.is_instance(tok):
-                    onset_indices.append(i)
-                    # seconds list is built along tokenization; reuse frame index if seconds missing
-                    # We derive the token's absolute time:
-                    sec_rel = (
-                        float(seconds[i])
-                        if i < len(seconds)
-                        else float(decoder_targets_frame_index[i].item())
-                        * (self.hop_length / DEFAULT_SAMPLE_RATE)
-                    )
+                    onset_indices.append(i_tok)
+                    if i_tok < len(seconds):
+                        sec_rel = float(seconds[i_tok])
+                    else:
+                        frame_index = int(decoder_targets_frame_index[i_tok].item())
+                        sec_rel = frame_index * (self.hop_length / DEFAULT_SAMPLE_RATE)
                     onset_secs_abs.append(sec_rel + float(begin_sec))
 
             onset_secs_abs = np.asarray(onset_secs_abs, dtype=np.float32)
 
-            # 3) fetch motif intervals for this piece and compute membership
-            intervals = self._motif_db.get(rel_key)  # shape [N,2], absolute seconds
-            onset_in_motif = (
-                mask_from_onsets(onset_secs_abs, intervals)
-                if onset_secs_abs.size > 0
-                else np.zeros((0,), dtype=np.float32)
+            debug_this = (not self._mnid_debug_done) and self.audio_name.startswith(
+                "Beethoven_Op002No1-01_AS35"
             )
 
-            # 4) build full per-token mask (length = max_token_len), set 1.0 at onset positions inside motifs
+            if debug_this:
+                print("\n==== MNID DEBUG BEGIN ====")
+                print("audio_name:", self.audio_name)
+                print("rel_wav:", rel_wav)
+                print("clip [begin_sec, end_sec] = [%.6f, %.6f]" % (begin_sec, end_sec))
+                print("n_onset_tokens in clip:", len(onset_indices))
+                print("onset_secs_abs (first 20):", onset_secs_abs[:20])
+
+                entry = self._motif_db._ensure_entry(
+                    self._motif_db.relkey_from_subset_path(rel_wav)
+                )
+                if entry is None:
+                    print("MotifNoteDB entry: NONE")
+                else:
+                    motif_onsets = entry["onsets"]
+                    print("motif_onsets.shape:", motif_onsets.shape)
+                    print("motif_onsets (first 20):", motif_onsets[:20])
+
+            # 3) query motif note labels (mask + ids + classes) for this performance
+            if onset_secs_abs.size > 0:
+                onset_mask, onset_motif_ids, onset_motif_classes = (
+                    self._motif_db.get_onset_labels(rel_wav, onset_secs_abs)
+                )
+            else:
+                onset_mask = np.zeros((0,), dtype=np.float32)
+                onset_motif_ids = []
+                onset_motif_classes = []
+
+            if debug_this:
+                print("onset_mask (first 20):", onset_mask[:20])
+                print("num motif onsets in this clip:", int(onset_mask.sum()))
+
+            # 4) build full per-token tensors: mask, BIOE, class_id, instance_id
             motif_mask = torch.zeros((self.max_token_length,), dtype=torch.float32)
+            motif_bioe = torch.zeros((self.max_token_length,), dtype=torch.long)
+            motif_class_id = torch.zeros((self.max_token_length,), dtype=torch.long)
+            motif_instance_id = torch.zeros((self.max_token_length,), dtype=torch.long)
+
+            # Binary mask + IDs on onset-token positions
             for j, pos in enumerate(onset_indices):
-                if j < len(onset_in_motif) and onset_in_motif[j] > 0.5:
+                if j < len(onset_mask) and onset_mask[j] > 0.5:
                     motif_mask[pos] = 1.0
+                    cls_str = (
+                        onset_motif_classes[j] if j < len(onset_motif_classes) else ""
+                    )
+                    inst_str = onset_motif_ids[j] if j < len(onset_motif_ids) else ""
+                    if cls_str:
+                        key_cls = f"{piece_key}|{cls_str}"
+                        motif_class_id[pos] = stable_hash_to_int32(key_cls)
+                    if inst_str:
+                        key_inst = f"{piece_key}|{inst_str}"
+                        motif_instance_id[pos] = stable_hash_to_int32(key_inst)
+
+            # BIOE labels over the onset-index sequence
+            inside = onset_mask > 0.5  # np.ndarray[bool], shape [n_onsets]
+            bioe = np.zeros_like(onset_mask, dtype=np.int64)  # 0=O
+
+            if inside.size > 0:
+                start = None
+                for j, flag in enumerate(inside):
+                    if flag and start is None:
+                        start = j  # enter motif region
+                    elif (not flag) and (start is not None):
+                        end = j - 1  # leave motif region, run [start, end]
+                        if end == start:
+                            bioe[start] = 1  # single-note motif -> B
+                        else:
+                            bioe[start] = 1  # B
+                            if end > start + 1:
+                                bioe[start + 1 : end] = 2  # I
+                            bioe[end] = 3  # E
+                        start = None
+                # run that reaches the last onset
+                if start is not None:
+                    end = inside.size - 1
+                    if end == start:
+                        bioe[start] = 1
+                    else:
+                        bioe[start] = 1
+                        if end > start + 1:
+                            bioe[start + 1 : end] = 2
+                        bioe[end] = 3
+
+            # Scatter BIOE labels back to token positions
+            for j, pos in enumerate(onset_indices):
+                if j < bioe.shape[0]:
+                    motif_bioe[pos] = int(bioe[j])
+
+            if debug_this:
+                num_pos = int(motif_mask.sum().item())
+                num_valid = int((decoder_targets != sm_tokenizer.PAD).sum().item())
+                frac = num_pos / max(1, num_valid)
+                print(
+                    f"MNID mask: {num_pos} positives / {num_valid} valid tokens ({frac:.6f} frac)"
+                )
+                print(
+                    "example motif_class_id (non-zero):",
+                    motif_class_id[motif_class_id != 0][:10].tolist(),
+                )
+                print(
+                    "example motif_instance_id (non-zero):",
+                    motif_instance_id[motif_instance_id != 0][:10].tolist(),
+                )
+                print("==== MNID DEBUG END ====\n")
+                self._mnid_debug_done = True
+
         except Exception as _e:
-            # robust fallback: emit zeros if anything goes wrong
+            print("MNID exception in SingleWavDataset:", repr(_e))
             motif_mask = torch.zeros((self.max_token_length,), dtype=torch.float32)
+            motif_bioe = torch.zeros((self.max_token_length,), dtype=torch.long)
+            motif_class_id = torch.zeros((self.max_token_length,), dtype=torch.long)
+            motif_instance_id = torch.zeros((self.max_token_length,), dtype=torch.long)
 
         row["decoder_targets_motif_mask"] = motif_mask
+        row["decoder_targets_motif_bioe"] = motif_bioe
+        row["decoder_targets_motif_class_id"] = motif_class_id
+        row["decoder_targets_motif_instance_id"] = motif_instance_id
 
         return row
 

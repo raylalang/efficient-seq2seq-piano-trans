@@ -12,7 +12,17 @@ from model.Layers import *
 from model.Mask import *
 
 # from model.HPPNet import HPPNet
-from data.constants import *
+from data.constants import (
+    sm_tokenizer,
+    Tokenizer,
+    TOKEN_PAD,
+    TOKEN_START,
+    TOKEN_END,
+    TOKEN_BLANK,
+    SEQUENCE_POOLING_SIZE,
+    DEFAULT_HOP_WIDTH,
+    DEFAULT_SAMPLE_RATE,
+)
 
 from torch.nn.utils.rnn import pad_sequence
 from config.utils import DictToObject
@@ -76,9 +86,23 @@ class Transformer(nn.Module):
         self.pad_token = TOKEN_PAD
         self.eos_token = TOKEN_END
 
-        self.enable_mnid = getattr(config, "enable_mnid", False)
+        # MNID configuration
+        mnid_cfg = getattr(config, "mnid", None)
+        if mnid_cfg is None:
+            self.enable_mnid = False
+            self.mnid_type = "binary"
+        else:
+            self.enable_mnid = bool(mnid_cfg.enable)
+            self.mnid_type = str(mnid_cfg.type)
+
         if self.enable_mnid:
-            self.mnid_head = nn.Linear(D, 1)
+            if self.mnid_type == "binary":
+                out_dim = 1
+            elif self.mnid_type == "bioe":
+                out_dim = 4
+            else:
+                raise ValueError(f"Unknown MNID type: {self.mnid_type}")
+            self.mnid_head = nn.Linear(D, out_dim)
 
     def encode(
         self, encoder_input_tokens, encoder_segment_ids=None, enable_dropout=True

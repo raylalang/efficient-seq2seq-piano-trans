@@ -4,7 +4,7 @@ import pretty_midi
 from multiprocessing import Pool, cpu_count
 from tqdm import tqdm
 
-from SIA import find_motives
+from .SIA import find_motives
 
 # Global toggle set after arg parsing
 FAST_IO = True  # default: prioritize speed over extra fsyncs

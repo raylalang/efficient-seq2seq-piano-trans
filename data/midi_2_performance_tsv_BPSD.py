@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
 Make BPSD cache/<work>><perf>.mid and cache/<work>><perf>.midi-notes.tsv
 with the EXACT SAME columns and format as the MAESTRO pipeline.
@@ -7,11 +5,11 @@ with the EXACT SAME columns and format as the MAESTRO pipeline.
 Columns (tab-separated, with header):
 type    type_id    onset_sec   duration_sec    offset_sec  pitch   velocity
 """
+
 import os, re, argparse, shutil
 import pandas as pd
 from glob import glob
 
-# same libs as your MAESTRO script
 import partitura
 
 # import symusic  # optional: not needed here
@@ -38,8 +36,9 @@ def process_midi_to_cache(mid_src_path: str, dataset_dir: str):
     if work is None:
         return False
 
-    # relpath in cache uses ">"
-    rel_gt = f"{work}>{perf}"
+    # # relpath in cache uses ">"
+    # rel_gt = f"{work}>{perf}"
+    rel_gt = base.replace(".mid", "")
     notes_tsv_path = os.path.join(dataset_dir, "cache", rel_gt + ".midi-notes.tsv")
     mid_out_path = os.path.join(dataset_dir, "cache", rel_gt + ".mid")
     os.makedirs(os.path.dirname(notes_tsv_path), exist_ok=True)
@@ -47,7 +46,6 @@ def process_midi_to_cache(mid_src_path: str, dataset_dir: str):
     # copy .mid
     shutil.copyfile(mid_src_path, mid_out_path)
 
-    # EXACTLY the same note extraction + columns as your MAESTRO script
     perf = partitura.load_performance(
         mid_src_path, merge_tracks=True, pedal_threshold=64
     )
@@ -78,7 +76,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bpsd_root", default="dataset/Beethoven_Piano_Sonata_Dataset_v2")
     ap.add_argument(
-        "--dataset_root", default="dataset/BPSD"
+        "--dataset_root", default="dataset/BPSD_v2"
     )  # target root (like MAESTRO)
     args = ap.parse_args()
 

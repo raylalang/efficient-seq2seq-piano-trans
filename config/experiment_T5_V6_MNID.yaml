@@ -1,0 +1,27 @@
+defaults:
+  - experiment_T5_V0
+
+model:
+  checkpoint_path: runs/Transformer-T5/251007-185013_NoContextDouble/cpt/latest.ckpt
+  mnid:
+    enable: true
+    type: binary
+
+training:
+  batch: 48
+  batch_test: 256
+  training_steps: 2000
+  lambda_mnid: 0.2
+  mnid_lr_multiplier: 4.0
+  online_testing: false
+  early_stop: true
+  early_stop_patience: 10
+  early_stop_min_delta: 1e-4
+  early_stop_monitor: validation/mnid_f1
+  early_stop_mode: max
+
+data:
+  n_frames: 1024
+  max_token_length: 2048
+  dataset_dir: dataset/BPSD_v2
+  dataset_dirs: [dataset/BPSD_v2]

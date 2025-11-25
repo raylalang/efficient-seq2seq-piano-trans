@@ -11,10 +11,6 @@ from torch.utils.data import DataLoader
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 
-# from torch.utils.data.distributed import DistributedSampler
-# from torch.optim.lr_scheduler import CosineAnnealingLR
-
-
 from omegaconf import OmegaConf
 import hydra
 from model.T5 import Transformer
@@ -26,67 +22,53 @@ from model.context_poolers import BeatPooler, BarPooler
 
 from data.dataset_Audio2Midi import Audio2Midi_Dataset
 from data.collate import collate_with_context
-import data.symbolic_music_tokenizer as sm_tokenizer
 
 import pytorch_lightning as pl
-from pytorch_lightning.loggers import WandbLogger, TensorBoardLogger
+from pytorch_lightning.loggers import TensorBoardLogger
 from pytorch_lightning.utilities.rank_zero import rank_zero_only
-
-# from pytorch_lightning.trainer.states import RunningStage, TrainerFn
+from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 from pytorch_lightning.strategies import DDPStrategy
 from pytorch_lightning.utilities.combined_loader import CombinedLoader
 
-# import wandb
 import json
 import pandas as pd
 from torch.utils.data import IterableDataset, Dataset, ConcatDataset
 
-# import editdistance
-
-# from torchaudio.transforms import MelSpectrogram
-
-# from lightning.pytorch.trainer.states import RunningStage, TrainerFn
-from data.constants import *
+from data.constants import (
+    sm_tokenizer,
+    TOKEN_PAD,
+    SEQUENCE_POOLING_SIZE,
+    DEFAULT_HOP_WIDTH,
+    DEFAULT_SAMPLE_RATE,
+)
 import gc
 import os
 
-# from sklearn.metrics import accuracy_score
 import matplotlib.pyplot as plt
 from data.mel import MelSpectrogram
 
-# from nnAudio.features import CQT, STFT
-# import nnAudio.utils
 from PIL import Image
 
 import torchaudio
 import metrics.transcription_metrics as transcription_metrics
 import numpy as np
 
-# from mir_eval.util import midi_to_hz
-# from mir_eval.multipitch import evaluate as evaluate_frames
 from mir_eval.transcription import precision_recall_f1_overlap as evaluate_notes
 from mir_eval.transcription_velocity import (
     precision_recall_f1_overlap as evaluate_notes_with_velocity,
 )
 import mir_eval
 
-# import wandb
 from datetime import datetime
 import time as std_time
 import socket
 
-# from torch.utils.tensorboard import SummaryWriter
-
-# from itertools import cycle
 import importlib
 
-# from itertools import chain
 from tqdm import tqdm
 from glob import glob
 import pandas as pd
 
-# from line_profiler import LineProfiler
-# from symusic import Score, TimeUnit
 from collections import defaultdict
 
 import visualize.transcription_visualizer as transcription_visualizer
@@ -162,9 +144,19 @@ class MT3Trainer(pl.LightningModule):
             )
             self.bar_pooler = BarPooler(d_model=self.config.model.emb_dim)
 
-        self.enable_mnid = getattr(self.config.model, "enable_mnid", False)
+        # MNID config (no legacy fallback)
+        mnid_cfg = self.config.model.mnid
+        self.enable_mnid = bool(mnid_cfg.enable)
+        self.mnid_type = str(mnid_cfg.type)
+
         if self.enable_mnid:
-            self.mnid_loss_fn = nn.BCEWithLogitsLoss(reduction="none")
+            if self.mnid_type == "binary":
+                self.mnid_loss_fn = nn.BCEWithLogitsLoss(reduction="none")
+            elif self.mnid_type == "bioe":
+                self.mnid_loss_fn = nn.CrossEntropyLoss(reduction="none")
+            else:
+                raise ValueError(f"Unknown MNID type: {self.mnid_type}")
+
             self.lambda_mnid = float(getattr(self.config.training, "lambda_mnid", 0.3))
 
     def forward(
@@ -215,6 +207,37 @@ class MT3Trainer(pl.LightningModule):
         for k in batch_list[0].keys():
             batch[k] = torch.cat([b[k] for b in batch_list], dim=0)
 
+        # === DEBUG: check MNID supervision presence and density ===
+        if (
+            self.enable_mnid
+            and "decoder_targets_motif_mask" in batch
+            and self.global_rank == 0
+            and self.global_step < 10
+        ):
+            m = batch["decoder_targets_motif_mask"]
+            valid = batch.get("decoder_targets_mask", torch.ones_like(m))
+            pos = (m > 0.5).sum().item()
+            total = valid.sum().item()
+            print(
+                f"[debug] MNID mask: {pos} positives / {total} valid tokens "
+                f"({pos / max(total,1):.6f} frac)"
+            )
+
+        if (
+            self.enable_mnid
+            and "decoder_targets_motif_bioe" in batch
+            and self.global_rank == 0
+            and self.global_step < 10
+        ):
+            bioe = batch["decoder_targets_motif_bioe"]
+            valid = batch.get("decoder_targets_mask", torch.ones_like(bioe))
+            bioe_valid = bioe[valid.bool()]
+            uniq, counts = torch.unique(bioe_valid, return_counts=True)
+            print(
+                "[debug] MNID BIOE label counts (valid tokens only):",
+                {int(u): int(c) for u, c in zip(uniq, counts)},
+            )
+
         outputs_dict = {}
         targets_dict = {}
         loss_dict = {}
@@ -241,18 +264,6 @@ class MT3Trainer(pl.LightningModule):
 
         decoder_targets_frame_index = batch["decoder_targets_frame_index"]
         encoder_decoder_mask = batch["encoder_decoder_mask"]
-
-        # Clip seq len if it is shorter than the max.
-        if False:
-            _, seq_len = targets.size()
-            max_seq_lens = batch["decoder_targets_len"].max()
-            if max_seq_lens < seq_len:
-                targets = targets[:, :max_seq_lens]
-                batch["decoder_targets_mask"] = batch["decoder_targets_mask"][
-                    :, :max_seq_lens
-                ]
-
-        batch_size, seq_len = targets.size()
 
         targets_dict["decoder_targets"] = targets
         targets_dict["decoder_targets_mask"] = targets_mask
@@ -359,29 +370,65 @@ class MT3Trainer(pl.LightningModule):
                 else:
                     loss_dict[dic["loss_name"]] = loss
                     total_loss += loss
-            if (
-                self.enable_mnid
-                and ("mnid_logits" in outputs_dict)
-                and ("decoder_targets_motif_mask" in batch)
-            ):
-                # mnid_logits: [B,T,1] -> [B,T]
-                mnid_logits = outputs_dict["mnid_logits"].squeeze(-1)
-                mnid_target = batch["decoder_targets_motif_mask"].to(
-                    mnid_logits.dtype
-                )  # [B,T]
-                # valid mask (ignore PAD)
-                if "decoder_targets_mask" in batch:
-                    valid = batch["decoder_targets_mask"].to(mnid_logits.dtype)
+            if self.enable_mnid and ("mnid_logits" in outputs_dict):
+                if self.mnid_type == "binary":
+                    # === Binary MNID: BCE on decoder_targets_motif_mask ===
+                    if "decoder_targets_motif_mask" not in batch:
+                        raise KeyError(
+                            "MNID type=binary but 'decoder_targets_motif_mask' missing in batch."
+                        )
+                    mnid_logits = outputs_dict["mnid_logits"].squeeze(-1)  # [B,T]
+                    mnid_target = batch["decoder_targets_motif_mask"].to(
+                        mnid_logits.dtype
+                    )  # [B,T]
+                    if "decoder_targets_mask" in batch:
+                        valid = batch["decoder_targets_mask"].to(mnid_logits.dtype)
+                    else:
+                        valid = torch.ones_like(mnid_target, dtype=torch.float32)
+                    bce = self.mnid_loss_fn(mnid_logits, mnid_target)  # [B,T]
+                    denom = torch.clamp(valid.sum(), min=1.0)
+                    mnid_loss = (bce * valid).sum() / denom
+                    loss_dict["mnid_bce"] = mnid_loss
+                    total_loss = total_loss + self.lambda_mnid * mnid_loss
+
+                elif self.mnid_type == "bioe":
+                    # === BIOE MNID: CE on decoder_targets_motif_bioe ===
+                    if "decoder_targets_motif_bioe" not in batch:
+                        raise KeyError(
+                            "MNID type=bioe but 'decoder_targets_motif_bioe' missing in batch."
+                        )
+                    mnid_logits = outputs_dict["mnid_logits"]  # [B,T,4]
+                    target = batch["decoder_targets_motif_bioe"].long()  # [B,T]
+
+                    if "decoder_targets_mask" in batch:
+                        valid = batch["decoder_targets_mask"].bool()  # [B,T]
+                    else:
+                        valid = torch.ones_like(target, dtype=torch.bool)
+
+                    B, T, C = mnid_logits.shape
+                    logits_flat = mnid_logits.view(B * T, C)
+                    target_flat = target.view(B * T)
+                    valid_flat = valid.view(B * T)
+
+                    # keep only valid tokens (non-padding)
+                    if valid_flat.any():
+                        logits_flat = logits_flat[valid_flat]
+                        target_flat = target_flat[valid_flat]
+                        ce = self.mnid_loss_fn(logits_flat, target_flat)  # [N]
+                        mnid_loss = ce.mean()
+                    else:
+                        mnid_loss = torch.zeros((), device=mnid_logits.device)
+                    loss_dict["mnid_ce"] = mnid_loss
+                    total_loss = total_loss + self.lambda_mnid * mnid_loss
+
                 else:
-                    valid = torch.ones_like(mnid_target, dtype=mnid_target.dtype)
-                bce = self.mnid_loss_fn(mnid_logits, mnid_target)  # [B,T]
-                # mask then average over valid positions
-                denom = torch.clamp(valid.sum(), min=1.0)
-                mnid_loss = (bce * valid).sum() / denom
-                loss_dict["mnid_bce"] = mnid_loss
-                total_loss = total_loss + self.lambda_mnid * mnid_loss
+                    raise ValueError(f"Unknown MNID type: {self.mnid_type}")
+
             loss_dict["loss"] = total_loss
         self.log_time_event("loss_cal_done")
+
+        if cal_metrics and self.enable_mnid and ("mnid_logits" in outputs_dict):
+            self.cal_mnid_metrics(outputs_dict, batch, metrics_dict)
 
         decoder_outputs = outputs_dict["decoder_outputs"]
         decoder_outputs_probs = torch.softmax(decoder_outputs, dim=-1)[
@@ -538,6 +585,82 @@ class MT3Trainer(pl.LightningModule):
                     metrict_ret["%s_%d" % (k, dataset_index)] = v
 
         metrics_dict.update(metrict_ret)
+
+    @rank_zero_only
+    def cal_mnid_metrics(
+        self, outputs_dict, batch, metrics_dict, metric_prefix: str = ""
+    ):
+        """
+        Compute MNID precision/recall/F1 (micro-averaged over valid tokens) and
+        add them into metrics_dict. For BIOE we collapse {B,I,O,E} into
+        inside-vs-outside (labels >0 treated as motif).
+        """
+        if "mnid_logits" not in outputs_dict:
+            return
+
+        logits = outputs_dict["mnid_logits"].detach()
+        prefix = metric_prefix
+
+        if self.mnid_type == "binary":
+            # logits: [B, T], target: [B, T] in {0,1}
+            logits = logits.squeeze(-1)  # [B,T]
+            target = batch["decoder_targets_motif_mask"].to(logits.device).float()
+            if "decoder_targets_mask" in batch:
+                valid = batch["decoder_targets_mask"].to(logits.device).float()
+            else:
+                valid = torch.ones_like(target, dtype=torch.float32)
+
+            mask = valid > 0.5
+            if not mask.any():
+                return
+
+            s = logits[mask]
+            y = target[mask]
+            # fixed threshold at logit 0.0 → prob 0.5
+            pred = (s >= 0.0).float()
+
+            tp = (pred * y).sum()
+            fp = (pred * (1.0 - y)).sum()
+            fn = ((1.0 - pred) * y).sum()
+
+        elif self.mnid_type == "bioe":
+            # logits: [B,T,4], target: [B,T] in {0,1,2,3}
+            target = batch["decoder_targets_motif_bioe"].to(logits.device).long()
+            if "decoder_targets_mask" in batch:
+                valid = batch["decoder_targets_mask"].to(logits.device).bool()
+            else:
+                valid = torch.ones_like(target, dtype=torch.bool)
+
+            if not valid.any():
+                return
+
+            pred_labels = logits.argmax(dim=-1)  # [B,T]
+
+            # collapse to binary: >0 ⇒ inside a motif
+            y = (target > 0) & valid
+            p = (pred_labels > 0) & valid
+
+            tp = (p & y).sum().float()
+            fp = (p & (~y)).sum().float()
+            fn = ((~p) & y).sum().float()
+
+        else:
+            return
+
+        denom_p = torch.clamp(tp + fp, min=1.0)
+        denom_r = torch.clamp(tp + fn, min=1.0)
+
+        precision = tp / denom_p
+        recall = tp / denom_r
+
+        if (precision + recall) > 0:
+            f1 = 2.0 * precision * recall / torch.clamp(precision + recall, min=1e-8)
+        else:
+            f1 = torch.zeros_like(precision)
+
+        metrics_dict[f"{prefix}mnid_precision"] = precision
+        metrics_dict[f"{prefix}mnid_recall"] = recall
+        metrics_dict[f"{prefix}mnid_f1"] = f1
 
     def training_step(
         self, batch, batch_idx, dataloader_idx=None
@@ -697,13 +820,14 @@ class MT3Trainer(pl.LightningModule):
             encoder_inputs = self.features_extracter(input_waves[:, :-1]).transpose(
                 -1, -2
             )
+            encoder_inputs = self.features_extracter(input_waves[:, :-1]).transpose(
+                -1, -2
+            )
             encoder_inputs = encoder_inputs.detach()
             if self.config.data.amplitude_to_db:
-                # assert self.config.data.features != "mel"
-                if self.config.data.features != "mel":
-                    encoder_inputs = torchaudio.transforms.AmplitudeToDB(top_db=80.0)(
-                        encoder_inputs
-                    )
+                encoder_inputs = torchaudio.transforms.AmplitudeToDB(top_db=80.0)(
+                    encoder_inputs
+                )
 
         # [B, n_tokens]
         target_tokens = batch["decoder_targets"]
@@ -1217,10 +1341,6 @@ def my_main(config: OmegaConf):
     torch.cuda.empty_cache()
     gc.collect()
 
-    # if socket.gethostname() == "sacs14":
-    #     config.data.dataset_dir='/nvme1/wei/data/maestro-v3.0.0/'
-
-    ####################################################
     # Get log dir.
     if config.training.log_dir is None:
         model_name = config.model.model_name
@@ -1263,24 +1383,41 @@ def my_main(config: OmegaConf):
         model.model.load_state_dict(state_dict, strict=config.model.strict_checkpoint)
 
     # model.model = torch.compile(model.model)
-
-    # Create logger.
-    # if "DEBUG" in os.environ and os.environ["DEBUG"] == "True":
-    #     wandb_logger = WandbLogger(
-    #         name=experiment_name + config.training.notes,
-    #         project="mt3-score-pytorch-debug",
-    #         offline=config.training.debug_log_offline,
-    #         save_dir=log_dir,
-    #     )  # , rank_zero_only=True
-    # else:
-    #     wandb_logger = WandbLogger(
-    #         name=experiment_name + config.training.notes,
-    #         project="AMT-audio-to-midi",
-    #         offline=False,
-    #         save_dir=log_dir,
-    #         notes=config.training.notes,
-    #     )  # , rank_zero_only=True
     tensorboard_logger = TensorBoardLogger(save_dir=log_dir)
+
+    callbacks = []
+    early_stop = bool(getattr(config.training, "early_stop", False))
+
+    if early_stop:
+        patience = int(getattr(config.training, "early_stop_patience", 2))
+        min_delta = float(getattr(config.training, "early_stop_min_delta", 5e-4))
+        monitor = str(
+            getattr(config.training, "early_stop_monitor", "validation/mnid_f1")
+        )
+        mode = str(getattr(config.training, "early_stop_mode", "max"))
+
+        # Early stopping on validation
+        early_stop_cb = EarlyStopping(
+            monitor=monitor,
+            mode=mode,
+            patience=patience,
+            min_delta=min_delta,
+            verbose=True,
+        )
+
+        # Checkpoint the best model + always keep 'last'
+        cpt_dir = os.path.join(log_dir, "cpt")
+        os.makedirs(cpt_dir, exist_ok=True)
+        ckpt_cb = ModelCheckpoint(
+            dirpath=cpt_dir,
+            filename="best-epoch{epoch:02d}-step{step:06d}",
+            monitor=monitor,
+            mode=mode,
+            save_top_k=1,
+            save_last=True,
+        )
+
+        callbacks = [early_stop_cb, ckpt_cb]
 
     # Save informations to log dir.
     if model.global_rank == 0:
@@ -1316,12 +1453,8 @@ def my_main(config: OmegaConf):
         config_dict = OmegaConf.to_container(config)
         if "CUDA_VISIBLE_DEVICES" in os.environ:
             config_dict["training"]["cuda"] = os.environ["CUDA_VISIBLE_DEVICES"]
-        # wandb_logger.log_hyperparams(config_dict)
 
-    logger_list = [
-        # wandb_logger,
-        tensorboard_logger
-    ]
+    logger_list = [tensorboard_logger]
     if config.training.mode != "train":
         logger_list = []
     trainer = pl.Trainer(
@@ -1335,7 +1468,7 @@ def my_main(config: OmegaConf):
         log_every_n_steps=50,
         gradient_clip_val=0.5,
         gradient_clip_algorithm="value",
-        # callbacks=[val_call_back,]
+        callbacks=callbacks,
         strategy=DDPStrategy(find_unused_parameters=True),
         precision="16-mixed",
         num_sanity_val_steps=0,

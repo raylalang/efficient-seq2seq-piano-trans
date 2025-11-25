@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
 Create MAESTRO-style audio.h5 for BPSD using torchaudio (matches MAESTRO builder):
   /<global_id> (group)
@@ -17,10 +15,8 @@ from torchaudio.transforms import Resample
 import numpy as np
 from tqdm import tqdm
 
-# If you read FLAC/MP3/M4A, make sure this backend is available in your env
 torchaudio.set_audio_backend("soundfile")
 
-# Keep these in sync with your repo
 DEFAULT_SAMPLE_RATE = 16000  # or import from data.constants
 
 AUDIO_EXTS = (".wav", ".flac", ".mp3", ".ogg", ".m4a")
@@ -43,7 +39,7 @@ def _list_ann_items(bpsd_root):
         m = re.match(r"Beethoven_(.+)_(AS35|FG58|FJ62|WK64)\.mid$", f, re.IGNORECASE)
         if m:
             work, perf = m.group(1), m.group(2)
-            rels.append(f"{work}/{perf}.wav")
+            rels.append(f"Beethoven_{work}_{perf}.wav")
     return rels  # index in this list == global id
 
 
@@ -57,8 +53,10 @@ def _index_audio_files(bpsd_root):
                 continue
             work, perf = _parse_work_perf(f)
             if work is None:
+                print(f"[WARN] Could not parse work/perf from {f}")
                 continue
-            rel = f"{work}/{perf}.wav"
+            # rel = f"{work}/{perf}.wav"
+            rel = f
             rel2path[rel] = os.path.join(root, f)
     return rel2path
 
@@ -66,7 +64,7 @@ def _index_audio_files(bpsd_root):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bpsd_root", default="dataset/Beethoven_Piano_Sonata_Dataset_v2")
-    ap.add_argument("--dataset_root", default="dataset/BPSD")
+    ap.add_argument("--dataset_root", default="dataset/BPSD_v2")
     ap.add_argument("--sample_rate", type=int, default=DEFAULT_SAMPLE_RATE)
     args = ap.parse_args()
 
@@ -77,11 +75,13 @@ def main():
     os.makedirs(os.path.dirname(out_h5), exist_ok=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    n = 0
     with h5py.File(out_h5, "w") as h5:
         for gid, rel in tqdm(list(enumerate(rels)), desc="Writing audio.h5"):
             if rel not in rel2path:
                 # If only .flac exists, you can extend _index_audio_files to normalize to .wav key
                 # or just keep ".wav" in rel but map to the actual extension here.
+                print(f"[WARN] Missing audio for {rel}, skipping")
                 continue
             path = rel2path[rel]
 
@@ -116,8 +116,9 @@ def main():
             grp.create_dataset(
                 "duration", data=float(wav.numel() / float(args.sample_rate))
             )
+            n += 1
 
-    print("Done:", out_h5)
+    print(f"Done: Wrote {n} audio groups to {out_h5}")
 
 
 if __name__ == "__main__":
