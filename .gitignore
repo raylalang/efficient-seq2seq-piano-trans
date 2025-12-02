@@ -54,3 +54,4 @@ log
 tmp*
 *.drawio
 *.csv
+*.ipynb

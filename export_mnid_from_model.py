@@ -37,6 +37,9 @@ from data.symbolic_music_tokenizer import (
     ONSET_SEC_UP_SAMPLING,
 )
 
+from torch.utils.data import DataLoader, ConcatDataset
+from data.dataset_Audio2Midi import Audio2Midi_Dataset
+from data.collate import collate_with_context
 
 # ---------- helpers for checkpoint loading ----------
 
@@ -68,8 +71,8 @@ def _load_weights(model: MT3Trainer, cfg: DictConfig) -> Tuple[List[str], List[s
     return missing, unexpected
 
 
-def _make_export_dir(cfg: DictConfig) -> str:
-    """Choose an export root based on log_dir + ckpt name."""
+def _make_export_dir(cfg: DictConfig, subset: str) -> str:
+    """Choose an export root based on log_dir + ckpt name + subset."""
     ckpt_path = cfg.model.checkpoint_path
     ckpt_base = (
         os.path.splitext(os.path.basename(ckpt_path))[0] if ckpt_path else "no_ckpt"
@@ -79,9 +82,13 @@ def _make_export_dir(cfg: DictConfig) -> str:
     ts = datetime.now().strftime("%y%m%d-%H%M%S")
 
     if log_dir:
-        export_root = os.path.join(log_dir, f"mnid_export")
+        # keep old name for test so existing exports still match
+        if subset == "test":
+            export_root = os.path.join(log_dir, "mnid_export")
+        else:
+            export_root = os.path.join(log_dir, f"mnid_export_{subset}")
     else:
-        export_root = os.path.join("mnid_export", f"{ckpt_base}_{ts}")
+        export_root = os.path.join("mnid_export", f"{ckpt_base}_{subset}_{ts}")
     os.makedirs(export_root, exist_ok=True)
     return export_root
 
@@ -277,6 +284,13 @@ def _find_preceding_onset_index(tokens_1d: np.ndarray, pitch_idx: int) -> int:
 def main(config: OmegaConf):
     cfg: DictConfig = config  # type: ignore
 
+    # Which split to export: "test" (default), "train", or "validation"
+    export_subset = str(getattr(cfg, "export_subset", "test")).lower()
+    if export_subset not in ("train", "validation", "test"):
+        raise ValueError(
+            f"export_subset must be train|validation|test, got {export_subset}"
+        )
+
     # force test mode; disable online-testing
     cfg.training.mode = "test"
     if hasattr(cfg.training, "online_testing"):
@@ -308,7 +322,7 @@ def main(config: OmegaConf):
     model = model.to(device)
     model.eval()
 
-    export_root = _make_export_dir(cfg)
+    export_root = _make_export_dir(cfg, export_subset)
     print(f"[export] writing MNID note export to: {export_root}")
 
     # MNID config
@@ -317,7 +331,64 @@ def main(config: OmegaConf):
     if not mnid_enabled:
         raise RuntimeError("MNID is disabled in config.model.mnid; nothing to export.")
 
-    dl = model.test_dataloader()
+    if export_subset == "test":
+        dl = model.test_dataloader()
+
+    elif export_subset == "validation":
+        # same as MT3Trainer.val_dataloader, but we just need the DataLoader
+        datasets = []
+        for dataset_index, dataset_dir in enumerate(cfg.data.dataset_dirs):
+            if not os.path.exists(dataset_dir):
+                raise ValueError(f"Dataset dir {dataset_dir} does not exist!")
+            datasets.append(
+                Audio2Midi_Dataset(
+                    cfg,
+                    dataset_dir,
+                    dataset_index=dataset_index,
+                    subset="validation",
+                    random_clip=False,
+                )
+            )
+        val_data = ConcatDataset(datasets)
+        dl = DataLoader(
+            val_data,
+            batch_size=cfg.training.batch_test,
+            num_workers=cfg.training.num_workers,
+            collate_fn=collate_with_context,
+            persistent_workers=(cfg.training.num_workers > 0),
+            pin_memory=True,
+            prefetch_factor=4,
+        )
+
+    elif export_subset == "train":
+        # copy of val/test dataloader logic but with subset="train" and random_clip=False
+        datasets = []
+        for dataset_index, dataset_dir in enumerate(cfg.data.dataset_dirs):
+            if not os.path.exists(dataset_dir):
+                raise ValueError(f"Dataset dir {dataset_dir} does not exist!")
+            datasets.append(
+                Audio2Midi_Dataset(
+                    cfg,
+                    dataset_dir,
+                    dataset_index=dataset_index,
+                    subset="train",
+                    random_clip=False,  # IMPORTANT: full pieces, no random clips
+                )
+            )
+        train_data = ConcatDataset(datasets)
+        dl = DataLoader(
+            train_data,
+            batch_size=cfg.training.batch_test,
+            num_workers=cfg.training.num_workers,
+            collate_fn=collate_with_context,
+            persistent_workers=(cfg.training.num_workers > 0),
+            pin_memory=True,
+            prefetch_factor=4,
+        )
+
+    else:
+        raise RuntimeError(f"Unhandled export_subset={export_subset}")
+
     sec_per_frame = float(DEFAULT_HOP_WIDTH) / float(DEFAULT_SAMPLE_RATE)
 
     # piece_key -> dict with 'notes' (list of dict) and 'scores' (list[float]) and 'meta'
